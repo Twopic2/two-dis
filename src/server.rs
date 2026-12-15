@@ -1,8 +1,8 @@
 use std::{collections::HashMap, sync::Arc};
 
-use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::TcpStream, sync::Mutex};
+use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::TcpStream, sync::{Mutex, mpsc}};
 
-use crate::{protocal::{Resp::{self, BulkString, Integer, NullString, SimpleError, SimpleString}, bulk_string, null_bulk_string, parse_buffer_to_resp, simple_error, simple_integer, simple_string}, storage::{DataTypes, Storage}};
+use crate::{actors::{self, ConnectionEnum, Request, Server, ServerMessage}, protocal::{Resp::{self, BulkString, Integer, NullString, SimpleError, SimpleString}, bulk_string, null_bulk_string, parse_buffer_to_resp, simple_error, simple_integer, simple_string}, storage::{DataTypes, Storage}};
 
 /* 
     * The way RESP is used in Redis as a request-response protocol is the following:
@@ -11,8 +11,10 @@ use crate::{protocal::{Resp::{self, BulkString, Integer, NullString, SimpleError
     * The server replies with one of the RESP types according to the command implementation.
 */
 
-pub async fn hanlde_connection(stream: &mut TcpStream, storage: Arc<Mutex<Storage>>) {
+pub async fn hanlde_connection(stream: &mut TcpStream, sender: mpsc::Sender<Request>) {
     let mut buffer = [0; 512];
+
+    let (connection_sender, mut connection_receiver) =  mpsc::channel::<ServerMessage>(32);
 
     loop {
         match stream.read(&mut buffer).await {
@@ -29,44 +31,26 @@ pub async fn hanlde_connection(stream: &mut TcpStream, storage: Arc<Mutex<Storag
                     },
                 };
 
-                let response = process_request(request, storage.clone()).await;
+                let request_2 = Request {
+                    value: request.clone(),
+                    sender: connection_sender.clone(), 
+                };
 
-                match response {
-                    SimpleString(value) => {
-                        if let Err(e) = stream.write_all(value.as_bytes()).await {
-                            eprintln!("Error writing to socket: {}", e);
-                        }
-                    },
-                    BulkString(value) => {
-                        if let Err(e) = stream.write_all(value.as_bytes()).await {
-                            eprintln!("Error writing to socket: {}", e);
-                        }  
-                    },
-                    SimpleError(value) => {
-                        if let Err(e) = stream.write_all(value.as_bytes()).await {
-                            eprintln!("Error writing to socket: {}", e);
-                        }
-                    },
-                    NullString(value) => {
-                        if let Err(e) = stream.write_all(value.as_bytes()).await {
-                            eprintln!("Error writing to socket: {}", e);  
-                        }
-                    }
-                    Integer(value) => {
-                        let value = simple_integer(value);
-
-                        if let Err(e) = stream.write_all(value.as_bytes()).await {
-                            eprintln!("Error writing to socket: {}", e);
-                        }  
-                    },
-                    _ => {
-                        return;
-                    }
+                if let Err(_) = sender.send(request_2).await{
+                    return;
                 }
             }
             Err(error) => {
                 eprintln!("Read error: {error}");
                 break;
+            }
+        }
+
+        if let Some(response) = connection_receiver.recv().await {
+            match response {
+                ServerMessage::Data(v) => {
+                    let _ = stream.write_all(v.to_string().as_bytes()).await;
+                },
             }
         }
     }
@@ -75,8 +59,8 @@ pub async fn hanlde_connection(stream: &mut TcpStream, storage: Arc<Mutex<Storag
 /* 
     * The redis-cli sends requests based on Array of Bulk Strings
 */
-pub async fn process_request(request: Resp, storage: Arc<Mutex<Storage>>) -> Resp {
-    let elements = match request {
+pub async fn process_request(request: Request, server: &mut Server) {
+    let elements = match request.value {
         Resp::SimpleString(_) => todo!(),
         Resp::SimpleError(_) => todo!(),
         Resp::Integer(_) => todo!(),
@@ -96,8 +80,9 @@ pub async fn process_request(request: Resp, storage: Arc<Mutex<Storage>>) -> Res
         }
     }
 
-    let mut gaurd = storage.lock().await;
-    process_commands(&commands, &mut gaurd)    
+    let response = process_commands(&commands, &mut server.storage);
+
+    request.sender.send(ServerMessage::Data(response)).await.unwrap();
 }
 
 fn process_commands(commands: &[String], storage: &mut Storage) -> Resp {
@@ -158,6 +143,29 @@ fn process_commands(commands: &[String], storage: &mut Storage) -> Resp {
 
             let insertion_num = storage.append(commands[1].clone(), commands[2].clone());
             Resp::Integer(insertion_num as i64)
+        }
+        "expire" => {
+            if commands.len() != 3 {
+                let error = simple_error("(error) third argument isn't an int");
+                return Resp::SimpleError(error)
+            }            
+
+            if let Err(_) = commands[2].clone().parse::<u64>() {
+                let error = simple_error("(error) ERR wrong number of arguments for expire command");
+                return Resp::SimpleError(error)
+            }   
+
+            let message = storage.expire(commands[1].clone(), commands[2].clone().parse::<u64>().unwrap());
+            Resp::Integer(message)
+        },
+        "ttl" => {
+            if commands.len() != 2 {
+                let error = simple_error("(error) ERR wrong number of arguments for 'ttl' command");
+                return Resp::SimpleError(error)
+            }
+
+            let ttl = storage.time_to_live(commands[1].clone());
+            Resp::Integer(ttl)
         }
         _ => {
             let error = simple_string("command not found");
