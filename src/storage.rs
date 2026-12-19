@@ -6,7 +6,7 @@
 
 use std::{collections::HashMap, time::{Duration, Instant}};
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub enum DataTypes {
     String(String),
     Array(Vec<String>)
@@ -26,7 +26,7 @@ impl ExpireDataType {
 
 #[derive(Default)]
 pub struct Storage {
-    storage: HashMap<String, DataTypes>,
+    pub storage: HashMap<String, DataTypes>,
     expire_storage: HashMap<String, ExpireDataType>,
 }
 
@@ -86,12 +86,12 @@ impl Storage {
     pub fn time_to_live(&mut self, key: String) -> i64 {
         if !self.storage.contains_key(&key) {
             return -2
-        } else if self.storage.contains_key(&key) && !self.expire_storage.contains_key(&key) {
-            return -1
         }
+        let Some(value) = self.expire_storage.get(&key) else {
+            return -1;
+        };
 
         let curr_time = Instant::now();
-        let value = self.expire_storage.get(&key).unwrap();
         
         let ttl = value.expiry_duration - curr_time.duration_since(value.expiry_init);
         ttl.as_secs() as i64 

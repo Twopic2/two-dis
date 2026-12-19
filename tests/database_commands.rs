@@ -7,27 +7,36 @@ use tokio::{
 };
 use two_dis::{
     SLOW_CYCLE,
-    actors::{Request, Server, ServerMessage, run_server},
+    actors::{ActorsMessage, Request, Server, ServerMessage, run_server},
     protocal::{Resp, parse_buffer_to_resp, string_array},
     storage::Storage,
 };
 
-fn database() -> mpsc::Sender<Request> {
+fn database() -> mpsc::Sender<ActorsMessage> {
     database_with_values(&[])
 }
 
-fn database_with_values(values: &[(&str, &str)]) -> mpsc::Sender<Request> {
+fn database_with_values(values: &[(&str, &str)]) -> mpsc::Sender<ActorsMessage> {
     let mut storage = Storage::default();
     for &(key, value) in values {
         storage.set(key.into(), value.into()).unwrap();
     }
 
     let (sender, receiver) = mpsc::channel(32);
-    tokio::spawn(run_server(Server::new(storage, receiver)));
+    let server = Server::new(storage, receiver, "127.0.0.1".into(), 6379);
+    tokio::spawn(run_server(server));
     sender
 }
 
-async fn execute(server: &mpsc::Sender<Request>, arguments: &[&str]) -> Resp {
+async fn execute(server: &mpsc::Sender<ActorsMessage>, arguments: &[&str]) -> Resp {
+    execute_on(server, arguments, false).await
+}
+
+async fn execute_on(
+    server: &mpsc::Sender<ActorsMessage>,
+    arguments: &[&str],
+    leader_connection: bool,
+) -> Resp {
     let arguments: Vec<String> = arguments
         .iter()
         .map(|argument| (*argument).into())
@@ -39,13 +48,17 @@ async fn execute(server: &mpsc::Sender<Request>, arguments: &[&str]) -> Resp {
 
     let (sender, mut replies) = mpsc::channel(1);
     server
-        .send(Request { value, sender })
+        .send(ActorsMessage::Client(Request {
+            value,
+            sender,
+            bin: frame.into_bytes(),
+            is_from_leader_connection: leader_connection,
+        }))
         .await
         .expect("server stopped before accepting the request");
-    let ServerMessage::Data(response) = replies
-        .recv()
-        .await
-        .expect("server stopped before replying");
+    let Some(ServerMessage::Data(response)) = replies.recv().await else {
+        panic!("expected a RESP reply");
+    };
     response
 }
 
@@ -494,7 +507,8 @@ async fn invalid_expire_seconds_return_an_error_without_panicking() {
         let response = execute(&server, &["EXPIRE", "key", seconds]).await;
 
         assert!(
-            matches!(&response, Resp::SimpleError(_)),
+            matches!(&response, Resp::SimpleError(error)
+                if error.contains("not an integer or out of range")),
             "seconds: {seconds:?}, response: {response:?}"
         );
         assert_eq!(
@@ -503,4 +517,143 @@ async fn invalid_expire_seconds_return_an_error_without_panicking() {
         );
         assert_eq!(execute(&server, &["TTL", "key"]).await, Resp::Integer(-1));
     }
+}
+
+#[tokio::test]
+async fn psync_sends_the_header_and_binary_rdb_in_one_reply() {
+    let (_, receiver) = mpsc::channel(1);
+    let mut server = Server::new(Storage::default(), receiver, "127.0.0.1".into(), 6379);
+    server.config.repli_id = 42;
+    server.config.repli_offset = 123;
+    let rdb = server.generate_rdb();
+    let header = format!("+FULLRESYNC 42 123\r\n${}\r\n", rdb.len());
+
+    let command = b"*3\r\n$5\r\nPSYNC\r\n$1\r\n?\r\n$2\r\n-1\r\n";
+    let value = parse_buffer_to_resp(command, &mut 0).unwrap();
+    let (sender, mut replies) = mpsc::channel(1);
+    two_dis::server::process_request(
+        Request {
+            value,
+            sender,
+            bin: Vec::new(),
+            is_from_leader_connection: true,
+        },
+        &mut server,
+    )
+    .await;
+
+    let Some(ServerMessage::Bytes(bytes)) = replies.recv().await else {
+        panic!("expected a binary PSYNC reply");
+    };
+    assert_eq!(bytes, [header.as_bytes(), &rdb].concat());
+}
+
+async fn subscribe_replica(server: &mpsc::Sender<ActorsMessage>) -> mpsc::Receiver<ServerMessage> {
+    let (sender, mut replica) = mpsc::channel(3);
+    let bin = b"*3\r\n$5\r\nPSYNC\r\n$1\r\n?\r\n$2\r\n-1\r\n".to_vec();
+    let value = parse_buffer_to_resp(&bin, &mut 0).unwrap();
+    server
+        .send(ActorsMessage::Client(Request {
+            value,
+            sender,
+            bin,
+            is_from_leader_connection: true,
+        }))
+        .await
+        .expect("leader stopped before PSYNC");
+
+    let reply = timeout(Duration::from_secs(5), replica.recv())
+        .await
+        .expect("timed out waiting for the PSYNC snapshot");
+    let Some(ServerMessage::Bytes(snapshot)) = reply else {
+        panic!("expected the PSYNC snapshot first");
+    };
+    assert!(snapshot.starts_with(b"+FULLRESYNC "));
+    replica
+}
+
+#[tokio::test]
+async fn replica_receives_original_set_and_del_frames_after_the_rdb() {
+    let server = database();
+    let mut replica = subscribe_replica(&server).await;
+
+    assert_eq!(
+        execute(&server, &["sEt", "key", "a\r\n\0b"]).await,
+        Resp::SimpleString("+OK\r\n".into())
+    );
+    assert_eq!(execute(&server, &["DEL", "key"]).await, Resp::Integer(1));
+
+    for expected in [
+        &b"*3\r\n$3\r\nsEt\r\n$3\r\nkey\r\n$5\r\na\r\n\0b\r\n"[..],
+        &b"*2\r\n$3\r\nDEL\r\n$3\r\nkey\r\n"[..],
+    ] {
+        let Ok(ServerMessage::Bytes(frame)) = replica.try_recv() else {
+            panic!("expected a replicated command");
+        };
+        assert_eq!(frame, expected);
+    }
+}
+
+#[tokio::test]
+async fn replica_actors_apply_leader_writes_with_closed_reply_channels() {
+    use two_dis::replication::ReplicaConfig;
+
+    let leader = database();
+    let (silent_sender, _) = mpsc::channel(1);
+
+    timeout(Duration::from_secs(5), async {
+        let mut replicas = Vec::new();
+        for port in [6380, 6381] {
+            let (replica, receiver) = mpsc::channel(32);
+            let mut server = Server::new(Storage::default(), receiver, "127.0.0.1".into(), port);
+            server
+                .config
+                .set_replication_values(Some(ReplicaConfig::new("127.0.0.1".into(), 6379)));
+            tokio::spawn(run_server(server));
+            replicas.push((replica, subscribe_replica(&leader).await));
+        }
+
+        for (args, expected) in [
+            (
+                &["SET", "key", "value"][..],
+                Resp::SimpleString("+value\r\n".into()),
+            ),
+            (
+                &["SET", "key", "new"][..],
+                Resp::SimpleString("+new\r\n".into()),
+            ),
+            (
+                &["APPEND", "key", "!"][..],
+                Resp::SimpleString("+new!\r\n".into()),
+            ),
+            (&["DEL", "key"][..], Resp::NullString("$-1\r\n".into())),
+        ] {
+            execute(&leader, args).await;
+            for (i, (replica, forwarded)) in replicas.iter_mut().enumerate() {
+                let Some(ServerMessage::Bytes(bin)) = forwarded.recv().await else {
+                    panic!("expected a forwarded command for replica {i}");
+                };
+                let mut index = 0;
+                let value =
+                    parse_buffer_to_resp(&bin, &mut index).expect("invalid forwarded command");
+                assert_eq!(index, bin.len());
+                replica
+                    .send(ActorsMessage::Client(Request {
+                        value,
+                        sender: silent_sender.clone(),
+                        bin,
+                        is_from_leader_connection: true,
+                    }))
+                    .await
+                    .expect("replica stopped before receiving the command");
+                assert_eq!(
+                    execute(replica, &["GET", "key"]).await,
+                    expected,
+                    "replica {i} after {args:?}"
+                );
+            }
+        }
+    })
+    .await
+    .expect("replication stalled");
 }

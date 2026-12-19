@@ -1,8 +1,8 @@
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::TcpStream, sync::{Mutex, mpsc}};
 
-use crate::{actors::{self, ConnectionEnum, Request, Server, ServerMessage}, protocal::{Resp::{self, BulkString, Integer, NullString, SimpleError, SimpleString}, bulk_string, null_bulk_string, parse_buffer_to_resp, simple_error, simple_integer, simple_string}, storage::{DataTypes, Storage}};
+use crate::{actors::{self, ActorsMessage, ConnectionEnum, Request, Server, ServerMessage}, commands::process_commands, protocal::{Resp::{self, BulkString, Integer, NullString, SimpleError, SimpleString}, bulk_string, null_bulk_string, parse_buffer_to_resp, simple_error, simple_integer, simple_string}, storage::{DataTypes, Storage}};
 
 /* 
     * The way RESP is used in Redis as a request-response protocol is the following:
@@ -11,56 +11,61 @@ use crate::{actors::{self, ConnectionEnum, Request, Server, ServerMessage}, prot
     * The server replies with one of the RESP types according to the command implementation.
 */
 
-pub async fn hanlde_connection(stream: &mut TcpStream, sender: mpsc::Sender<Request>) {
+pub async fn hanlde_connection(stream: &mut TcpStream, 
+    sender: mpsc::Sender<ActorsMessage>,
+    leader_connection: bool) {
     let mut buffer = [0; 512];
 
     let (connection_sender, mut connection_receiver) =  mpsc::channel::<ServerMessage>(32);
 
     loop {
-        match stream.read(&mut buffer).await {
-            Ok(0) => {
-                return;
-            }
-            Ok(size) => if size > 0 {
-                let mut index: usize = 0;
-                let request = match parse_buffer_to_resp(&buffer,&mut index) {
-                    Ok(val) => val,
-                    Err(_) => {
-                        eprintln!("Error with request parsing");
+        tokio::select! {
+            result = stream.read(&mut buffer) => {
+                let size = match result {
+                    Ok(0) => return,
+                    Ok(size) => size,
+                    Err(error) => {
+                        eprintln!("Read error: {error}");
                         return;
-                    },
+                    }
                 };
 
-                let request_2 = Request {
-                    value: request.clone(),
-                    sender: connection_sender.clone(), 
+                let mut index = 0;
+                let value = parse_buffer_to_resp(&buffer[..size], &mut index).unwrap();
+
+                let request = Request {
+                    value,
+                    sender: connection_sender.clone(),
+                    bin: buffer[..index].to_vec(),
+                    is_from_leader_connection: leader_connection,
                 };
 
-                if let Err(_) = sender.send(request_2).await{
+                if sender.send(ActorsMessage::Client(request)).await.is_err() {
                     return;
                 }
             }
-            Err(error) => {
-                eprintln!("Read error: {error}");
-                break;
-            }
-        }
 
-        if let Some(response) = connection_receiver.recv().await {
-            match response {
-                ServerMessage::Data(v) => {
-                    let _ = stream.write_all(v.to_string().as_bytes()).await;
-                },
+            message = connection_receiver.recv() => {
+                let Some(response) = message else { return };
+
+                let bytes = match response {
+                    ServerMessage::Data(value) => value.to_string().into_bytes(),
+                    ServerMessage::Bytes(bytes) => bytes,
+                };
+
+                if stream.write_all(&bytes).await.is_err() {
+                    return;
+                }
             }
         }
-    }
+}
 }
 
 /* 
     * The redis-cli sends requests based on Array of Bulk Strings
 */
 pub async fn process_request(request: Request, server: &mut Server) {
-    let elements = match request.value {
+    let elements = match request.value.clone() {
         Resp::SimpleString(_) => todo!(),
         Resp::SimpleError(_) => todo!(),
         Resp::Integer(_) => todo!(),
@@ -80,96 +85,58 @@ pub async fn process_request(request: Request, server: &mut Server) {
         }
     }
 
-    let response = process_commands(&commands, &mut server.storage);
+    if commands[0].eq_ignore_ascii_case("replconf") 
+    && commands.get(1).is_some_and(|c| c.eq_ignore_ascii_case("ack")) {
+        for waiter in &mut server.wait_handler_sender {
+            if waiter.connection.same_channel(&request.sender) {
+                let _ = waiter.wait_handler_sender.send(ServerMessage::Data(Resp::Integer(1))).await;
+            }
+        }
 
-    request.sender.send(ServerMessage::Data(response)).await.unwrap();
+        return;
+    }
+
+    // ! This is so bad but who cares this is only meant to be a side hw
+    let response = if commands[0].eq_ignore_ascii_case("psync") {
+        let rdb = server.generate_rdb();
+        let mut bytes = format!(
+            "+FULLRESYNC {} {}\r\n${}\r\n",
+            server.config.repli_id, server.config.repli_offset, rdb.len()
+        ).into_bytes();
+        // The binary snapshot has no trailing CRLF.
+        bytes.extend_from_slice(&rdb);
+
+        server.replicas.push(request.sender.clone());
+        let active = server.replicas.iter().filter(|tx| !tx.is_closed()).count();
+        println!(
+            "Replica connected | Active replicas: {active} | Replication offset: {} ",
+            server.config.repli_offset
+        );
+        ServerMessage::Bytes(bytes)
+    } else {
+        ServerMessage::Data(process_commands(&commands, &request, server).await)
+    };
+
+    let _ = request.sender.send(response).await;
+    server.config.repli_offset += request.bin.len() as u64;
 }
 
-fn process_commands(commands: &[String], storage: &mut Storage) -> Resp {
-    match commands[0].to_lowercase().as_str() {
-        "ping" => {
-            let ping = simple_string("PONG");
-            return Resp::SimpleString(ping)
-        },
-        "echo" => {
-            let echo = bulk_string(&commands[1]);
-            return Resp::BulkString(echo)
-        }
-        "set" => {
-            if commands.len() != 3 {
-                let error = simple_error("(error) ERR wrong number of arguments for 'set' command");
-                return Resp::SimpleError(error)
+pub async fn wait_hanlder(timeout: u64,
+    mut wait_handler_receiver: mpsc::Receiver<ServerMessage>) -> i64 {
+
+    let mut interval_timer = tokio::time::interval(Duration::from_millis(timeout));
+    interval_timer.tick().await;
+
+
+    loop {
+        tokio::select! {
+            Some(_) = wait_handler_receiver.recv() => {
+                return 1; 
             }
-
-            let value = match storage.set(commands[1].clone(), commands[2].clone()) {
-                Ok(v) => v,
-                Err(_) => todo!(),
-            };
-
-            let value = simple_string(&value);
-            return Resp::SimpleString(value)
-        },
-        "get" => {
-            if commands.len() != 2 {
-                let error = simple_error("(error) ERR wrong number of arguments for 'get' command");
-                return Resp::SimpleError(error)  
+            _ = interval_timer.tick() => {
+                return 0;
             }
-
-            if let Some(v) = storage.get(commands[1].clone()) {
-                let value = simple_string(&v);
-                return Resp::SimpleString(value) 
-            } else {
-                let null = null_bulk_string();
-                return Resp::NullString(null)
-            }   
-        },
-        "del" => {
-            if commands.len() < 2 {
-                let error = simple_error("(error) ERR wrong number of arguments for 'del' command");
-                return Resp::SimpleError(error)
-            }
-
-            let deletion_num: usize = commands[1..]
-                .iter()
-                .map(|key| storage.del(key.clone()))
-                .sum();
-            Resp::Integer(deletion_num as i64)            
-        }
-        "append" => {
-            if commands.len() != 3 {
-                let error = simple_error("(error) ERR wrong number of arguments for 'append' command");
-                return Resp::SimpleError(error)
-            }
-
-            let insertion_num = storage.append(commands[1].clone(), commands[2].clone());
-            Resp::Integer(insertion_num as i64)
-        }
-        "expire" => {
-            if commands.len() != 3 {
-                let error = simple_error("(error) third argument isn't an int");
-                return Resp::SimpleError(error)
-            }            
-
-            if let Err(_) = commands[2].clone().parse::<u64>() {
-                let error = simple_error("(error) ERR wrong number of arguments for expire command");
-                return Resp::SimpleError(error)
-            }   
-
-            let message = storage.expire(commands[1].clone(), commands[2].clone().parse::<u64>().unwrap());
-            Resp::Integer(message)
-        },
-        "ttl" => {
-            if commands.len() != 2 {
-                let error = simple_error("(error) ERR wrong number of arguments for 'ttl' command");
-                return Resp::SimpleError(error)
-            }
-
-            let ttl = storage.time_to_live(commands[1].clone());
-            Resp::Integer(ttl)
-        }
-        _ => {
-            let error = simple_string("command not found");
-            return Resp::SimpleError(error)
         }
     }
+
 }
