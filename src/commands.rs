@@ -182,24 +182,17 @@ pub async fn process_commands(commands: &[String], request: &Request, server: &m
                 });
             }
 
-            let client = request.sender.clone();
             let mut count = 0;
 
-            tokio::spawn(async move {
-                while let Some(result) = tasks.join_next().await {
-                    if let Ok(value) = result {
-                        count += value;
-                    }
-
-                    if count >= num_replicas as i64 {
-                        break;
-                    }
+            while let Some(result) = tasks.join_next().await {
+                if let Ok(value) = result {
+                    count += value;
                 }
 
-                let _ = client.send(
-                    ServerMessage::Data(Resp::Integer(count))
-                ).await;
-            });
+                if count >= num_replicas as i64 {
+                    break;
+                }
+            }
 
             Resp::Integer(count)
         }
