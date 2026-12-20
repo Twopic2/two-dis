@@ -65,7 +65,9 @@ fn repeated_reads_and_changes_to_returned_values_do_not_change_storage() {
     let mut storage = Storage::default();
     storage.set("key".into(), "original".into()).unwrap();
 
-    let mut value = storage.get("key".into()).unwrap();
+    let Some(mut value) = storage.get("key".into()) else {
+        panic!("expected the stored value");
+    };
     value.push_str(" changed");
 
     assert_eq!(value, "original changed");

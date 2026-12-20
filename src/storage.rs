@@ -6,28 +6,28 @@
 
 use std::{collections::HashMap, time::{Duration, Instant}};
 
+#[derive(Clone, Debug)]
 pub enum DataTypes {
     String(String),
     Array(Vec<String>)
 }
 
-pub struct StorageDataType {
-    pub data_value: DataTypes,
-    pub expiry: Option<Duration>
-
+#[derive(Clone)]
+pub struct ExpireDataType {
+    pub expiry_duration: Duration,
+    pub expiry_init: Instant,
 }
 
-impl StorageDataType {
-    pub fn new(data_value: DataTypes, expiry: Option<Duration>) -> Self {
-        Self { data_value, expiry }
+impl ExpireDataType {
+    pub fn new(expiry_duration: Duration, expiry_init: Instant) -> Self {
+        Self { expiry_duration, expiry_init}
     }
 }
 
 #[derive(Default)]
 pub struct Storage {
-    storage: HashMap<String, DataTypes>,
-    expire_storage: HashMap<String, StorageDataType>,
-    key_creation_time: HashMap<String, Instant>,
+    pub storage: HashMap<String, DataTypes>,
+    expire_storage: HashMap<String, ExpireDataType>,
 }
 
 impl Storage {
@@ -38,7 +38,6 @@ impl Storage {
 
     // TODO: Make sure to set up array of keys
     pub fn del(&mut self, key: String) -> usize {
-        self.key_creation_time.remove(&key);
         if let Some(_) = self.storage.remove(&key) {
            1 
         } else {
@@ -82,5 +81,51 @@ impl Storage {
                 todo!()
             }
         }
+    }
+
+    pub fn time_to_live(&mut self, key: String) -> i64 {
+        if !self.storage.contains_key(&key) {
+            return -2
+        }
+        let Some(value) = self.expire_storage.get(&key) else {
+            return -1;
+        };
+
+        let curr_time = Instant::now();
+        
+        let ttl = value.expiry_duration - curr_time.duration_since(value.expiry_init);
+        ttl.as_secs() as i64 
+    }
+
+    // TODO: Add more arguments
+    pub fn expire(&mut self, key: String, seconds: u64) -> i64 {
+        if !self.storage.contains_key(&key) {
+            return 0
+        }
+        let now = Instant::now();
+
+        let expire = ExpireDataType::new( Duration::from_secs(seconds), now); 
+        self.expire_storage.insert(key, expire);
+
+        1
+    }
+
+    pub fn expire_key(&mut self) {
+        if self.expire_storage.is_empty() {
+            return;
+        }
+
+        let curr_time = Instant::now();
+
+        self.expire_storage.retain(|key, value| {
+            let elapsed = curr_time.duration_since(value.expiry_init);
+
+            if elapsed >= value.expiry_duration {
+                self.storage.remove(key);
+                false
+            } else {
+                true
+            }
+        });
     }
 }

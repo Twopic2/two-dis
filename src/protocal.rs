@@ -73,7 +73,7 @@ pub fn array(parts: &[Resp]) -> String {
     ! RespParser
 */
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Resp {
     SimpleString(String),
     SimpleError(String),
@@ -82,6 +82,20 @@ pub enum Resp {
     NullString(String),
     Array(Vec<Self>),
     NullArray,
+}
+
+impl std::fmt::Display for Resp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::SimpleString(value) | Self::SimpleError(value) | Self::BulkString(value) => {
+                f.write_str(value)
+            }
+            Self::Integer(value) => write!(f, ":{value}\r\n"),
+            Self::NullString(_) => f.write_str("$-1\r\n"),
+            Self::Array(values) => f.write_str(&array(values)),
+            Self::NullArray => f.write_str("*-1\r\n"),
+        }
+    }
 }
 
 pub fn parse_buffer_to_resp(buffer: &[u8], index: &mut usize) -> Result<Resp, ()> {
